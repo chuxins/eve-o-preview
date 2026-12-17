@@ -1,0 +1,203 @@
+diff --git a/src/Eve-O-Preview/Services/Logs/CombatLogService.cs b/src/Eve-O-Preview/Services/Logs/CombatLogService.cs
+index 043dcc9..1e839f4 100644
+--- a/src/Eve-O-Preview/Services/Logs/CombatLogService.cs
++++ b/src/Eve-O-Preview/Services/Logs/CombatLogService.cs
+@@ -29,16 +29,24 @@ public sealed partial class CombatLogService : IWorkspaceCombatLogs, IDisposable
+     private readonly Channel<bool> _wake = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
+         { SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite });
+     private readonly ConcurrentDictionary<string, byte> _dirty = new(StringComparer.OrdinalIgnoreCase);
+     private readonly ConcurrentQueue<(string Action, CombatResetScope Scope, string? Character, TaskCompletionSource<CommandResult> Result)> _commands = new();
+     private readonly Dictionary<string, int> _failures = new(StringComparer.OrdinalIgnoreCase);
+     private readonly List<FileSystemWatcher> _watchers = new();
+     private readonly Dictionary<string, (string Path, DateTimeOffset Session, long Length)> _localTails = new(StringComparer.OrdinalIgnoreCase);
+     private long _lastLocalProbe;
++    // Durable read offsets are the only authority on what has been consumed. The
++    // filesystem watcher can miss or coalesce notifications for a file another
++    // process keeps open, so a cheap length sweep re-reads anything that grew.
++    private readonly ConcurrentDictionary<string, long> _observedLengths = new(StringComparer.OrdinalIgnoreCase);
++    private long _lastSweep;
++    // The worker parks on the wake channel, so a periodic self-wake is what makes the
++    // length sweep run when no filesystem notification ever arrives.
++    private readonly Timer _sweepClock;
+     private readonly Timer _clock;
+     private CombatLogSnapshot _snapshot;
+     private CombatLogSnapshot _lastRealSnapshot;
+     private CombatLogSettings _settings = new();
+     private string _directory = "", _watchSignature = "", _status = "Disabled";
+     private int _rescan = 1, _configurationDirty = 1, _watcherInterrupted;
+     private int _staticDataDirty;
+     private volatile bool _running = true, _disposed;
+@@ -80,16 +88,17 @@ public sealed partial class CombatLogService : IWorkspaceCombatLogs, IDisposable
+         string databasePath, EveLogCatalog catalog, Func<DateTimeOffset> now, CharacterSystemCache? currentSystems = null)
+     {
+         _preferences = preferences; _characters = characters; _logger = logger; _databasePath = databasePath;
+         _catalog = catalog; _now = now;
+         CurrentSystems = currentSystems ?? new();
+         _snapshot = new("Starting", "", now(), preferences.CombatLogs.WindowSeconds, [], []);
+         _lastRealSnapshot = _snapshot;
+         _clock = new Timer(_ => Wake(), null, Timeout.Infinite, Timeout.Infinite);
++        _sweepClock = new Timer(_ => Wake(), null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
+         preferences.Changed += ConfigurationChanged;
+         if (characters is not null) characters.Changed += Wake;
+         if (catalog.StaticData is not null) catalog.StaticData.DataReplaced += StaticDataChanged;
+         // Startup may have upgraded an installed index without changing its FC build.
+         // Re-enrich the retained visible window once; never re-ingest or dispatch hits.
+         _staticDataDirty = 1;
+         _worker = Task.Run(Run);
+         Wake();
+@@ -179,16 +188,21 @@ public sealed partial class CombatLogService : IWorkspaceCombatLogs, IDisposable
+                     {
+                         if (Interlocked.Exchange(ref _rescan, 0) != 0)
+                         {
+                             if (Interlocked.Exchange(ref _watcherInterrupted, 0) != 0) _watchSignature = "";
+                             EnsureWatchers();
+                             Reconcile(store!);
+                         }
+                         ProbeLocalTails();
++                        if (Stopwatch.GetElapsedTime(_lastSweep).TotalSeconds >= 2)
++                        {
++                            _lastSweep = Stopwatch.GetTimestamp();
++                            SweepLogFiles();
++                        }
+                         foreach (string path in _dirty.Keys.Take(64))
+                         {
+                             if (_stop.IsCancellationRequested) break;
+                             _dirty.TryRemove(path, out _);
+                             ReadFile(store!, path);
+                         }
+                         if (!_dirty.IsEmpty) Wake();
+                     }
+@@ -210,17 +224,17 @@ public sealed partial class CombatLogService : IWorkspaceCombatLogs, IDisposable
+                     Volatile.Write(ref _snapshot, _snapshot with { Status = _warning }); Notify();
+                     while (_commands.TryDequeue(out var command)) command.Result.TrySetResult(CommandResult.Error(_warning));
+                 }
+             }
+         }
+         catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
+         finally
+         {
+-            _clock.Dispose(); CloseWatchers(); store?.Dispose();
++            _clock.Dispose(); _sweepClock.Dispose(); CloseWatchers(); store?.Dispose();
+             _simulationStore?.Dispose();
+             while (_simulationCommands.TryDequeue(out var simulation)) simulation.Result.TrySetResult(CommandResult.Error("Log service has stopped."));
+             while (_commands.TryDequeue(out var command)) command.Result.TrySetResult(CommandResult.Error("Log service has stopped."));
+         }
+     }
+ 
+     private void Configure()
+     {
+@@ -261,16 +275,53 @@ public sealed partial class CombatLogService : IWorkspaceCombatLogs, IDisposable
+                 Interlocked.Exchange(ref _rescan, 1); Wake();
+             };
+             _watchers.Add(watcher);
+             watcher.EnableRaisingEvents = true; // Subscribe before the startup/recovery enumeration.
+         }
+         _watchSignature = signature;
+     }
+ 
++    /// <summary>
++    /// Cheap safety net for notifications the watcher never delivered: the client
++    /// holds its log open and can write without a distinct change event. Only file
++    /// metadata is inspected here; a real read still goes through the single worker.
++    /// </summary>
++    private void SweepLogFiles()
++    {
++        foreach (string folder in new[] { "Gamelogs", "Chatlogs" })
++        {
++            string directory = Path.Combine(_directory, folder);
++            if (!Directory.Exists(directory)) continue;
++            foreach (FileInfo file in new DirectoryInfo(directory).EnumerateFiles("*.txt"))
++            {
++                if (folder == "Chatlogs" && !EveLogParser.IsLocalFile(file.Name)) continue;
++                if (_observedLengths.TryGetValue(file.FullName, out long known))
++                {
++                    if (known == file.Length) continue;
++                    _logger.Warning("Combat log sweep recovered {File}: {Delta} bytes grew without a usable change notification",
++                        file.Name, file.Length - known);
++                }
++                Dirty(file.FullName);
++            }
++        }
++    }
++
++    /// <summary>
++    /// Tolerated clock skew between the client's log timestamps and the system clock.
++    /// Location changes are idempotent history; combat totals stay on a short window so
++    /// a broken clock cannot inflate live DPS.
++    /// </summary>
++    private static TimeSpan FutureTolerance(LogEventKind kind) => kind switch
++    {
++        LogEventKind.SystemChange => TimeSpan.FromMinutes(15),
++        LogEventKind.Unknown or LogEventKind.Connection => TimeSpan.FromMinutes(2),
++        _ => TimeSpan.FromSeconds(2)
++    };
++
+     private bool IsCandidate(string path)
+     {
+         string? parent = Path.GetDirectoryName(path);
+         return Path.GetExtension(path).Equals(".txt", StringComparison.OrdinalIgnoreCase)
+             && (string.Equals(parent, Path.Combine(_directory, "Gamelogs"), StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(parent, Path.Combine(_directory, "Chatlogs"), StringComparison.OrdinalIgnoreCase)
+                     && EveLogParser.IsLocalFile(Path.GetFileName(path)));
+     }
+@@ -305,41 +356,56 @@ public sealed partial class CombatLogService : IWorkspaceCombatLogs, IDisposable
+     {
+         if (!IsCandidate(path)) return;
+         try
+         {
+             Interlocked.Increment(ref _fileReadCount);
+             StoredLogFile? previous;
+             LogReadBatch batch;
+             long length;
++            bool rebuildHeader;
+             using (var stream = CompleteLogReader.OpenShared(path))
+             {
+                 string identity = CompleteLogReader.Identity(stream);
+                 previous = store.ReadFile(identity);
++                // The client creates the file before its header block exists, so a
++                // checkpoint can be saved with no listener. That checkpoint cannot
++                // classify any later line; rebuild the header from the file head
++                // instead of silently discarding every following event.
++                rebuildHeader = previous is not null && previous.Header.Listener is null;
+                 length = stream.Length;
+-                batch = CompleteLogReader.Read(stream, identity, previous?.Cursor);
++                batch = CompleteLogReader.Read(stream, identity, rebuildHeader ? null : previous?.Cursor);
+             }
+-            var header = previous is not null && previous.Cursor.Generation == batch.Cursor.Generation ? previous.Header : new LogHeader();
++            var header = previous is not null && !rebuildHeader && previous.Cursor.Generation == batch.Cursor.Generation
++                ? previous.Header : new LogHeader();
+             foreach (var line in batch.Lines) header = EveLogParser.ReadHeader(header, line.Text);
+             var players = new HashSet<string>(_characters?.KnownCharacters.Keys ?? [], StringComparer.OrdinalIgnoreCase);
+             var entries = new List<PositionedLogEntry>();
+             bool chat = Path.GetDirectoryName(path)!.Equals(Path.Combine(_directory, "Chatlogs"), StringComparison.OrdinalIgnoreCase);
+             foreach (var line in batch.Lines)
+             {
+                 ParsedLogEntry? entry = EveLogParser.Parse(line.Text, header, chat, _catalog, players, _settings.Language);
+                 // Older checkpoints have no language. New message evidence can fill
+                 // that hint without replaying a file or changing its durable offset.
+                 if (_settings.Language == LogLanguage.Automatic && header.Language == LogLanguage.Automatic
+                     && entry is { EventKind: not LogEventKind.Unknown, Language: not LogLanguage.Automatic })
+                     header = header with { Language = entry.Language };
+-                // Never allow a bad clock or corrupted future entry to pin live DPS/location.
+-                if (entry is not null && entry.Timestamp <= _now().AddSeconds(2)) entries.Add(new(line.Offset, entry));
++                // Never allow a bad clock or corrupted future entry to pin live DPS. The
++                // client stamps game-log lines from its own clock, which can run tens of
++                // seconds ahead of the system clock; a location is harmless to accept in
++                // that window, while damage totals stay strict.
++                if (entry is not null && entry.Timestamp <= _now() + FutureTolerance(entry.EventKind))
++                    entries.Add(new(line.Offset, entry));
+             }
+             store.Commit(new(path, batch.Cursor, header), entries);
+             _simulationStore?.Commit(new(path, batch.Cursor, header), entries);
++            _observedLengths[path] = length;
++            _logger.Verbose("Combat log read {File} len={Length} lines={Lines} prev={Prev} gen={Gen} rebuild={Rebuild} listener={Listener} langSetting={Setting} langHeader={HeaderLang} entries={Entries}",
++                Path.GetFileName(path), length, batch.Lines.Count, previous?.Cursor.Offset, batch.Cursor.Generation,
++                rebuildHeader, header.Listener, _settings.Language, header.Language, entries.Count);
+             if (chat && !header.Ambiguous && EveLogParser.IsLocalChannel(header.Channel) && header.Listener is { } listener)
+             {
+                 var session = header.Session ?? entries.Select(x => x.Entry.Timestamp).DefaultIfEmpty(DateTimeOffset.MinValue).Max();
+                 if (!_localTails.TryGetValue(listener, out var tail) || session >= tail.Session || tail.Path.Equals(path, StringComparison.OrdinalIgnoreCase))
+                     _localTails[listener] = (path, session > tail.Session ? session : tail.Session, length);
+             }
+             if (!header.Ambiguous)
+                 // EVE timestamps have one-second precision and writes can be delayed.
