@@ -62,6 +62,6 @@ Rollback does re-introduce the silent-drop behaviour, since it is a stock upstre
 - 104 unit tests pass (CombatLog / LogLanguage / ChineseLog / LiveThumbnails filters).
 - Live five-client session: a real jump was committed within 2 seconds, and a 100-byte chat-log write missed by the filesystem watcher was recovered by the sweep.
 
-`sha256: aef8feb53aaf4c3d72629d248c06dca9e9bab3e5ee824f6ca551ef68ac792a24`
+`sha256: 1db7342d4b900a24b5870ecf874c8bf1a8d59267a163acb3ff1bde3b985c12c0`
 
 Source, patch and the upstream issue text: https://github.com/chuxins/eve-o-preview

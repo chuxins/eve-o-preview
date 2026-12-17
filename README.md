@@ -1,5 +1,7 @@
 # EVE-O Preview
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 Keep an eye on your EVE characters and switch between them with a click or a hotkey. Arrange live previews, build character cycling groups, and tune frame rates and audio for your fleet.
 
 **Every feature is free.** Available on Windows today.
